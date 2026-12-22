@@ -1,4 +1,4 @@
-"""Native, retained, code-only release of the exact first-publication-date fix.
+"""Native, retained, code-only releases for two explicitly reviewed v1 deltas.
 
 No SAM deploy, Lambda update API, environment update, IAM mutation or V2 operation
 is permitted here. Only an existing CloudFormation Code property may change.
@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
 from tools import thn_production_release as retained
 from tools.thn_production_service import CONFIG
 from tools.v1_publication_date_patch import PatchRejected,require,validate_publish_date_change
+from tools.v1_zooblog_devices_patch import MODE as DEVICE_MODE, validate_handler
 from tools.classify_production_promotion import classify_selection,git_patch_documents,PromotionSelectionError
 
 STACK='zoolanding-content-hub-prod'
@@ -36,9 +37,11 @@ MODE='v1-preserve-published-at'
 CONTRACT='zoolanding-v1-publication-date-release/v1'
 
 
-def patch_deployed_zip(body,base_source,candidate_source):
+def patch_deployed_zip(body,base_source,candidate_source,mode=MODE):
     require(isinstance(body,bytes) and len(body)<=50*1024*1024,'v1_zip_size_invalid')
-    validate_publish_date_change(base_source.decode('utf-8'),candidate_source.decode('utf-8'))
+    require(mode in (MODE, DEVICE_MODE), 'v1_release_mode_invalid')
+    validate = validate_handler if mode == DEVICE_MODE else validate_publish_date_change
+    validate(base_source.decode('utf-8'),candidate_source.decode('utf-8'))
     result=io.BytesIO()
     try:
         with zipfile.ZipFile(io.BytesIO(body)) as old,zipfile.ZipFile(result,'w') as new:
@@ -136,16 +139,21 @@ def workflow_context():
     context=dict(sourceSha=parents[2],sourceTree=_git('rev-parse',parents[2]+'^{tree}'),targetBaseSha=parents[1],mergeTree=_git('rev-parse','HEAD^{tree}'))
     require(_git('merge-tree','--write-tree',parents[1],parents[2])==context['mergeTree'],'v1_merge_tree_mismatch')
     mode=classify_selection(os.environ.get('PRODUCTION_PROMOTION_SELECTION_JSON'),**context,v1_documents=git_patch_documents(context['targetBaseSha'],context['mergeTree']))
-    require(mode==MODE,'v1_release_mode_invalid')
+    require(mode in (MODE, DEVICE_MODE),'v1_release_mode_invalid')
     require(all(re.fullmatch('[1-9][0-9]*',os.environ.get(key,'')) for key in ('GITHUB_RUN_ID','GITHUB_RUN_ATTEMPT')),'v1_run_identity_invalid')
-    return {**context,'headSha':head}
+    return {**context,'headSha':head,'mode':mode}
+
+
+def _contract(context):
+    return 'zoolanding-v1-zooblog-devices/v1' if context.get('mode') == DEVICE_MODE else CONTRACT
 
 
 def _prefix(context):
-    return f'thn/production/hub/v1-publication-date/{context["headSha"]}/{os.environ["GITHUB_RUN_ID"]}/{os.environ["GITHUB_RUN_ATTEMPT"]}/'
+    family = DEVICE_MODE if context.get('mode') == DEVICE_MODE else 'v1-publication-date'
+    return f'thn/production/hub/{family}/{context["headSha"]}/{os.environ["GITHUB_RUN_ID"]}/{os.environ["GITHUB_RUN_ATTEMPT"]}/'
 
 
-def _capture(session):
+def _capture(session, context=None):
     require(session.client('sts').get_caller_identity()['Account']==retained.ACCOUNT,'v1_account_mismatch')
     baseline=retained.snapshot(session.client('cloudformation'),STACK)
     require(baseline['status'] in {'CREATE_COMPLETE','UPDATE_COMPLETE','UPDATE_ROLLBACK_COMPLETE','IMPORT_COMPLETE'},'v1_existing_stable_stack_required')
@@ -154,8 +162,16 @@ def _capture(session):
     function=session.client('lambda').get_function(FunctionName=FUNCTION)
     configuration=function['Configuration']
     require(configuration.get('Version')=='$LATEST' and configuration.get('PackageType')=='Zip' and configuration.get('Handler')=='lambda_function.lambda_handler','v1_function_kind_mismatch')
-    aliases=session.client('lambda').list_aliases(FunctionName=FUNCTION).get('Aliases',[])
-    require(not aliases,'v1_aliases_not_supported')
+    if (context or {}).get('mode') == DEVICE_MODE:
+        require(configuration.get('FunctionArn')==f'arn:aws:lambda:{retained.REGION}:{retained.ACCOUNT}:function:{FUNCTION}','v1_wrong_function_arn')
+        require(baseline['terminationProtection'] is True,'v1_termination_protection_required')
+        require(baseline['roleArn']==f"arn:aws:iam::{retained.ACCOUNT}:role/{CONFIG['executionRole']}",'v1_wrong_execution_role')
+        aliases=[r for r in baseline['resources'] if r.get('ResourceType')=='AWS::Lambda::Alias']
+        require(all(not str(r.get('PhysicalResourceId','')).startswith(configuration['FunctionArn']+':') for r in aliases),
+                'v1_stack_alias_not_supported')
+    else:
+        aliases=session.client('lambda').list_aliases(FunctionName=FUNCTION).get('Aliases',[])
+        require(not aliases,'v1_aliases_not_supported')
     return baseline,configuration,aliases,function['Code']['Location']
 
 
@@ -178,19 +194,19 @@ def _url(coordinate):
 
 
 def _safe_receipt(record,status):
-    return {'contract':CONTRACT,'status':status,'sourceSha':record['source']['headSha'],'targetFunction':FUNCTION,'changedProperties':['Code'],'changedRuntimeFiles':['lambda_function.py'],'beforeCodeSha256':record['beforeCodeSha256'],'candidateCodeSha256':record['candidateCodeSha256'],'nativeInventorySha256':record['previewSha256'],'reviewDigest':record['digest'],'rollbackSealed':True,'v2Changed':False,'infrastructureChanged':False,'environmentChanged':False,'publishedAtPolicy':'preserve original; use current timestamp only on first publication'}
+    return {'contract':record['contract'],'mode':record['source'].get('mode',MODE),'status':status,'sourceSha':record['source']['headSha'],'targetFunction':FUNCTION,'changedProperties':['Code'],'changedRuntimeFiles':['lambda_function.py'],'beforeCodeSha256':record['beforeCodeSha256'],'candidateCodeSha256':record['candidateCodeSha256'],'nativeInventorySha256':record['previewSha256'],'reviewDigest':record['digest'],'rollbackSealed':True,'v2Changed':False,'infrastructureChanged':False,'environmentChanged':False,'publishedAtPolicy':'preserve original; use current timestamp only on first publication'}
 
 
 def prepare(session,context,pointer_file,receipt_file):
     cf=session.client('cloudformation');s3=session.client('s3')
-    baseline,configuration,aliases,location=_capture(session)
+    baseline,configuration,aliases,location=_capture(session,context)
     original=retained.parse_template(baseline['original']);processed=retained.parse_template(baseline['processed'])
     body=_download_code(location)
     require(base64.b64encode(hashlib.sha256(body).digest()).decode()==configuration['CodeSha256'],'v1_download_checksum_mismatch')
     require(configuration.get('CodeSize')==len(body),'v1_download_size_mismatch')
     base_source=subprocess.check_output(['git','show',context['targetBaseSha']+':lambda_function.py'],cwd=ROOT)
     candidate_source=(ROOT/'lambda_function.py').read_bytes()
-    patched=patch_deployed_zip(body,base_source,candidate_source)
+    patched=patch_deployed_zip(body,base_source,candidate_source,context['mode'])
     # Reuse the existing function-boundary artifact check; no new build/dependencies enter the ZIP.
     from tools.check_lambda_artifacts import validate_artifact
     import tempfile
@@ -205,12 +221,12 @@ def prepare(session,context,pointer_file,receipt_file):
     code=retained.seal_object(s3,bucket,prefix+'candidate-code.zip',patched)
     candidate=candidate_template(original,code)
     template=retained.seal_object(s3,bucket,prefix+'candidate-template.json',retained.canonical(candidate))
-    request=dict(StackName=STACK,ChangeSetName='v1-publication-date-'+os.environ['GITHUB_RUN_ID']+'-'+os.environ['GITHUB_RUN_ATTEMPT'],ChangeSetType='UPDATE',TemplateURL=_url(template),Parameters=[{'ParameterKey':p['ParameterKey'],'UsePreviousValue':True} for p in baseline['parameters']],Capabilities=['CAPABILITY_NAMED_IAM','CAPABILITY_AUTO_EXPAND'],Tags=baseline['tags'],Description='Preserve article publication dates; existing v1 Lambda code only')
+    request=dict(StackName=STACK,ChangeSetName=(DEVICE_MODE if context['mode']==DEVICE_MODE else 'v1-publication-date')+'-'+os.environ['GITHUB_RUN_ID']+'-'+os.environ['GITHUB_RUN_ATTEMPT'],ChangeSetType='UPDATE',TemplateURL=_url(template),Parameters=[{'ParameterKey':p['ParameterKey'],'UsePreviousValue':True} for p in baseline['parameters']],Capabilities=['CAPABILITY_NAMED_IAM','CAPABILITY_AUTO_EXPAND'],Tags=baseline['tags'],Description='Reviewed Content Hub v1 Lambda code only: '+context['mode'])
     if baseline.get('roleArn'):request['RoleARN']=baseline['roleArn']
     # Reject code/config/stack/source drift before creating even the retained preview.
     created_at=int(time.time())
-    record={'contract':CONTRACT,'source':context,'baselineSha256':retained.sha(baseline),'configurationSha256':retained.sha(stable_configuration(configuration)),'beforeCodeSha256':configuration['CodeSha256'],'beforeCodeSize':configuration['CodeSize'],'beforeRevisionId':configuration['RevisionId'],'aliasesSha256':retained.sha(aliases),'candidateCodeSha256':base64.b64encode(hashlib.sha256(patched).digest()).decode(),'candidateCodeSize':len(patched),'code':code,'candidateTemplate':template,'baselineOriginal':before_original,'baselineProcessed':before_processed,'recoveryCode':recovery_code,'recoveryTemplate':recovery_template,'stackId':baseline['stackId'],'createdAt':created_at,'expiresAt':created_at+3600}
-    fresh,config,alias,_=_capture(session);validate_live_baseline(record,fresh,config,alias);require(workflow_context()==context,'v1_source_changed_before_preview')
+    record={'contract':_contract(context),'source':context,'baselineSha256':retained.sha(baseline),'configurationSha256':retained.sha(stable_configuration(configuration)),'beforeCodeSha256':configuration['CodeSha256'],'beforeCodeSize':configuration['CodeSize'],'beforeRevisionId':configuration['RevisionId'],'aliasesSha256':retained.sha(aliases),'candidateCodeSha256':base64.b64encode(hashlib.sha256(patched).digest()).decode(),'candidateCodeSize':len(patched),'code':code,'candidateTemplate':template,'baselineOriginal':before_original,'baselineProcessed':before_processed,'recoveryCode':recovery_code,'recoveryTemplate':recovery_template,'stackId':baseline['stackId'],'createdAt':created_at,'expiresAt':created_at+3600}
+    fresh,config,alias,_=_capture(session,context);validate_live_baseline(record,fresh,config,alias);require(workflow_context()==context,'v1_source_changed_before_preview')
     arn=cf.create_change_set(**request)['Id']
     cf.get_waiter('change_set_create_complete').wait(ChangeSetName=arn)
     preview=retained.describe_preview(cf,arn);validate_preview(preview)
@@ -231,7 +247,7 @@ def execute(session,context,pointer_file,receipt_file):
     pointer=json.loads(Path(pointer_file).read_text(encoding='utf-8'))
     require(pointer.get('bucket')==CONFIG['bucket'] and pointer.get('key')==_prefix(context)+'review.json','v1_review_pointer_scope_invalid')
     record=json.loads(retained.verify_object(s3,pointer))
-    require(record.get('contract')==CONTRACT and record.get('source')==context and record.get('digest')==retained.sha({k:v for k,v in record.items() if k!='digest'}),'v1_review_integrity_invalid')
+    require(record.get('contract')==_contract(context) and record.get('source')==context and record.get('digest')==retained.sha({k:v for k,v in record.items() if k!='digest'}),'v1_review_integrity_invalid')
     require(type(record['createdAt']) is int and record['createdAt']<=int(time.time())<record['expiresAt'] and record['expiresAt']-record['createdAt']==3600,'v1_review_expired')
     expected_names={'code':'candidate-code.zip','candidateTemplate':'candidate-template.json','baselineOriginal':'baseline-original.json','baselineProcessed':'baseline-processed.json','recoveryCode':'recovery/code.zip','recoveryTemplate':'recovery/template.json'}
     require(all(record[key].get('bucket')==CONFIG['bucket'] and record[key].get('key')==_prefix(context)+name for key,name in expected_names.items()),'v1_retained_object_scope_invalid')
@@ -245,11 +261,11 @@ def execute(session,context,pointer_file,receipt_file):
     validate_templates(json.loads(objects['baselineOriginal']),json.loads(objects['baselineProcessed']),original,processed,record['code'])
     require(retained.sha(original)==record['originalSha256'] and retained.sha(processed)==record['processedSha256'] and retained.sha(_parameters(preview.get('Parameters',[])))==record['parametersSha256'],'v1_preview_content_drift')
     require(workflow_context()==context,'v1_source_changed_before_execution')
-    baseline,configuration,aliases,_=_capture(session);validate_live_baseline(record,baseline,configuration,aliases)
+    baseline,configuration,aliases,_=_capture(session,context);validate_live_baseline(record,baseline,configuration,aliases)
     # Only execution mutation: one already reviewed native Code-only change set.
     cf.execute_change_set(StackName=record['stackId'],ChangeSetName=record['changeSetArn'])
     cf.get_waiter('stack_update_complete').wait(StackName=record['stackId'])
-    after,config,aliases,_=_capture(session)
+    after,config,aliases,_=_capture(session,context)
     require(config.get('CodeSize')==record['candidateCodeSize'],'v1_postrelease_code_size_mismatch')
     require(config['CodeSha256']==record['candidateCodeSha256'] and retained.sha(stable_configuration(config))==record['configurationSha256'] and retained.sha(aliases)==record['aliasesSha256'],'v1_postrelease_configuration_mismatch')
     validate_templates(json.loads(objects['baselineOriginal']),json.loads(objects['baselineProcessed']),retained.parse_template(after['original']),retained.parse_template(after['processed']),record['code'])
@@ -268,7 +284,7 @@ def main():
     args=parser.parse_args()
     try:
         context=workflow_context()
-        if args.operation=='check':print('v1_exact_date_patch_source_verified');return 0
+        if args.operation=='check':print('v1_exact_source_verified');return 0
         require(args.pointer and args.receipt,'v1_internal_receipt_paths_required')
         import boto3
         session=boto3.Session(region_name=retained.REGION)
