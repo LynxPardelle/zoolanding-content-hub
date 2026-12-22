@@ -117,6 +117,16 @@ function, uses an exact custom artifact allowlist. This prevents v2 handlers,
 tests, documentation, workflows, and unrelated repository files from entering a
 legacy or cross-function Lambda package.
 
+### ZooBlog trusted devices
+
+The protected v1 action endpoint accepts a separate device-management contract only with the explicit blog-device header, exact HTTPS origin, domain, staff profile and hub. A fresh interactive Auth Admin software-token verification permits one enrollment within five minutes. The issuing session is never a device session. Other services do not recognize these grants.
+
+The device has a 30-minute editorial session and a 90-day rolling inactivity limit. Renewal atomically replaces the two independent HttpOnly secrets and the CSRF binding. Only hashes are retained in the private metadata partition. Losing the rotation response requires enrollment again. An approved user may list and revoke their own devices after interactive authentication. A device can revoke itself. Revocation and role or session-version changes are checked against current state on every request. Removing local cookies alone does not revoke server access.
+
+Delegation covers list, detail, create, validate, submit, approve and publish for the ZooBeriah site only, subject to the user's current permissions. The delegated grant cannot edit, archive, unpublish, administer users or authorize other devices. Existing interactive requests retain their behavior.
+
+The exact `v1-zooblog-devices` selection validates the Git source, changed paths and both reviewed handler versions. The retained workflow replaces only the v1 handler in the deployed archive and rejects a native preview that changes any property except the existing function's Code. The retained recovery template and archive preserve the previous version. No table, IAM policy, Auth Admin environment, V2 route or Cognito setting changes.
+
 ### Narrow v1 publication-date release
 
 The normal `feature -> dev -> test -> main` graph has one explicit compatible

@@ -1,7 +1,7 @@
 """Credential-free selection of an exact reviewed TEST -> main merge.
 
-The sole deployable v1 exception preserves first-publication dates. There is no
-general legacy fallback, hash-only bypass, or V2 deployment in this workflow.
+Both deployable v1 changes require their own exact reviewed source scope.
+There is no general legacy fallback or V2 deployment in this workflow.
 """
 import json
 import os
@@ -13,6 +13,7 @@ import subprocess
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:sys.path.insert(0,str(ROOT))
 from tools.v1_publication_date_patch import PatchRejected, validate_source_patch
+from tools.v1_zooblog_devices_patch import MODE as DEVICE_MODE, validate_devices_patch
 
 COORDINATES = ("sourceSha", "sourceTree", "targetBaseSha", "mergeTree")
 FIELDS = {"schemaVersion", "mode", *COORDINATES}
@@ -36,11 +37,17 @@ def classify_selection(raw, *, sourceSha, sourceTree, targetBaseSha, mergeTree, 
     try:
         if not isinstance(raw,str) or not raw or len(raw.encode('utf-8'))>4096: raise ValueError()
         value = json.loads(raw,object_pairs_hook=_object)
-        if not isinstance(value,dict) or set(value)!=FIELDS or type(value['schemaVersion']) is not int or value['schemaVersion']!=1 or value['mode'] not in {'thn-source-only','v1-preserve-published-at'} or not all(_git(value[key]) for key in COORDINATES): raise ValueError()
+        if not isinstance(value,dict) or set(value)!=FIELDS or type(value['schemaVersion']) is not int or value['schemaVersion']!=1 or value['mode'] not in {'thn-source-only','v1-preserve-published-at',DEVICE_MODE} or not all(_git(value[key]) for key in COORDINATES): raise ValueError()
     except (ValueError,UnicodeError,RecursionError):
         raise PromotionSelectionError("production_selection_invalid") from None
     if any(value[key]!=context[key] for key in COORDINATES):
         raise PromotionSelectionError("production_selection_stale")
+    if value['mode']==DEVICE_MODE:
+        try:
+            if not isinstance(v1_documents,tuple) or len(v1_documents)!=2:raise PatchRejected()
+            validate_devices_patch(*v1_documents)
+        except (PatchRejected,TypeError):
+            raise PromotionSelectionError('production_zooblog_patch_invalid') from None
     if value['mode']=='v1-preserve-published-at':
         try:
             if not isinstance(v1_documents,tuple) or len(v1_documents)!=2:raise PatchRejected()
@@ -71,7 +78,7 @@ def main(argv=None):
         context={key:os.environ.get("PROMOTED_"+re.sub(r"([a-z])([A-Z])",r"\1_\2",key).upper()) for key in COORDINATES}
         try:requested=json.loads(raw or '{}').get('mode')
         except (ValueError,AttributeError):requested=None
-        documents=git_patch_documents(context['targetBaseSha'],context['mergeTree']) if requested=='v1-preserve-published-at' else None
+        documents=git_patch_documents(context['targetBaseSha'],context['mergeTree']) if requested in ('v1-preserve-published-at',DEVICE_MODE) else None
         mode=classify_selection(raw, **context,v1_documents=documents)
     except PromotionSelectionError as error:
         print(str(error),file=sys.stderr)
