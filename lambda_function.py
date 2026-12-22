@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import time
 import unicodedata
 from datetime import datetime, timezone
@@ -202,6 +203,8 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         if path == "/features/content-hub/read":
             return _read_response(event)
         if path == "/features/content-hub/action":
+            if _header(event, "x-zlp-blog-device") == "manage":
+                return _blog_device_response(event, request_id)
             return _action_response(event, request_id)
         if path == "/features/content-hub/public-action":
             return _public_action_response(event, request_id)
@@ -214,6 +217,69 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         return _error_response(500, "internal_error", "Content hub request failed", request_id)
 
 
+_BLOG_SITE = "zooberiahsystems.com"
+_BLOG_FIELDS = {
+    "articleList": set(),
+    "articleDetail": {"articleId"},
+    "createArticle": {
+        "articleId", "title", "summary", "category", "tags", "slug", "language", "path",
+        "articleContent", "seoTitle", "seoDescription", "robots", "commentPolicy",
+        "coverUpload", "imageAlt", "primarySite",
+    },
+    "validate": {"articleId"},
+    "submitReview": {"articleId"},
+    "approveArticle": {"articleId"},
+    "publish": {"articleId", "revisionId", "language", "path"},
+}
+
+
+def _require_blog_request(payload, binding, profile, hub, kind, operation):
+    # The CLI uses one canonical representation. Reject alternate locations
+    # for article IDs, hub IDs, render targets, metadata and action aliases.
+    fields = payload["input"]
+    if (
+        not _cover_editing_enabled(profile, hub)
+        or profile.get("authProfileId") != "staff"
+        or operation not in _BLOG_FIELDS
+        or binding != {"hubId": "zoosite-main", kind: operation}
+        or set(payload) - {"domain", "pageId", "sourceId" if kind == "read" else "actionId", "input"}
+        or set(fields) - ({"contentHub"} | _BLOG_FIELDS[operation])
+        or fields.get("primarySite", _BLOG_SITE) != _BLOG_SITE
+    ):
+        raise ContentHubForbidden()
+
+
+def _blog_article(article):
+    return (
+        isinstance(article, dict)
+        and article.get("primarySite") == _BLOG_SITE
+        and article.get("hubId") == "zoosite-main"
+        and article.get("ownerDraftDomain") == article.get("originDraftDomain") == "zoositioweb.com.mx"
+        and article.get("publishedPrimarySite", _BLOG_SITE) == _BLOG_SITE
+    )
+
+
+def _require_blog_article(article, article_id):
+    if not _blog_article(article) or article.get("articleId") != article_id:
+        raise ContentHubNotFound()
+
+
+def _require_blog_revision(article, revision):
+    if (not revision or revision.get("hubId") != article["hubId"]
+            or revision.get("articleId") != article["articleId"]
+            or revision.get("locale") != article.get("primaryLocale")
+            or revision.get("revisionId") != article.get("latestRevisionId")
+            or not revision.get("packageKey")):
+        raise ContentHubNotFound()
+
+
+def _require_blog_package(article, package):
+    if (not _blog_article(package) or package.get("articleId") != article["articleId"]
+            or package.get("locale") != article.get("primaryLocale")
+            or package.get("revisionId") != article.get("latestRevisionId")):
+        raise ContentHubNotFound()
+
+
 def _read_response(event: dict[str, Any]) -> dict[str, Any]:
     payload, session, profile, hub = _authorized_request(event, mutation=False)
     binding = _content_hub_binding(payload)
@@ -221,7 +287,10 @@ def _read_response(event: dict[str, Any]) -> dict[str, Any]:
     if read_kind not in READ_CAPABILITIES:
         raise ContentHubError("Unsupported content hub read")
     _require_content_hub_access(session, profile, hub, READ_CAPABILITIES[read_kind], READ_PERMISSIONS[read_kind])
-    data = _handle_read(read_kind, payload, binding, profile, hub)
+    delegated = session.get("blogDevice") is True
+    if delegated:
+        _require_blog_request(payload, binding, profile, hub, "read", read_kind)
+    data = _handle_read(read_kind, payload, binding, profile, hub, blog_device=delegated)
     return _json_response(200, {"ok": True, "data": _public_payload(data)})
 
 
@@ -236,6 +305,8 @@ def _action_response(event: dict[str, Any], request_id: str) -> dict[str, Any]:
         raise ContentHubError("Unsupported content hub action")
     try:
         _require_content_hub_access(session, profile, hub, ACTION_CAPABILITIES[action_kind], ACTION_PERMISSIONS[action_kind])
+        if session.get("blogDevice") is True:
+            _require_blog_request(payload, binding, profile, hub, "action", action_kind)
     except ContentHubError as exc:
         _audit_action_event(
             request_id,
@@ -392,6 +463,161 @@ def _audit_key_segment(value: str) -> str:
     return text[:128] or "unknown"
 
 
+# Desktop delegation never becomes an Auth Admin session. The two HttpOnly
+# secrets have separate purposes and rotate together with a new CSRF binding.
+_BLOG_GRANT = "__Host-zlp_blog_grant"
+_BLOG_ACCESS = "__Host-zlp_blog_session"
+_BLOG_CSRF = "__Host-zlp_blog_csrf"
+_BLOG_IDLE = 90 * 86400
+_BLOG_LIFETIME = 1800
+_BLOG_SCOPE = "zooberiahsystems.com/zoosite-main/v1"
+
+
+def _blog_boundary(event, profile):
+    origins = {"prod": "https://zoositioweb.com.mx", "test": "https://test.zoolandingpage.com.mx"}
+    if (profile["domain"] != "zoositioweb.com.mx" or profile["authProfileId"] != "staff"
+            or _header(event, HUB_HEADER) != "zoosite-main"
+            or profile["environment"] not in origins
+            or _header(event, "origin") != origins[profile["environment"]]):
+        raise ContentHubForbidden()
+    return _hub_for(profile, "zoosite-main")
+
+
+def _blog_owner(profile, subject):
+    return _sha256(json.dumps([_tenant_profile_key(profile), profile["tenantId"], _BLOG_SCOPE, subject]))
+
+
+def _blog_user(profile, entry):
+    subject = _safe_id(entry.get("subject"))
+    user = _store().get_auth_user(_tenant_profile_key(profile), "USER#" + subject)
+    if (not user or user.get("enabled") is not True or user.get("approvalStatus") != "approved"
+            or int(user.get("sessionVersion") or 0) != int(entry.get("sessionVersion") or -1)
+            or not _string_list(user.get("roles"))):
+        raise ContentHubForbidden()
+    return user
+
+
+def _blog_authorize(event, profile, *, access):
+    value = _cookie_value(event, _BLOG_ACCESS if access else _BLOG_GRANT)
+    match = re.fullmatch(r"([a-f0-9]{64})\.([a-f0-9]{32})\.([A-Za-z0-9_-]{43})", value)
+    if not match:
+        raise ContentHubUnauthorized()
+    owner, device_id, secret = match.groups()
+    entry = _store().get_blog_device("ZBD#" + owner, "DEVICE#" + device_id)
+    now = _now_epoch()
+    if (not entry or entry.get("revokedAt") or entry.get("scope") != _BLOG_SCOPE
+            or entry.get("pk") != "ZBD#" + _blog_owner(profile, entry.get("subject"))
+            or entry.get("tenantProfileKey") != _tenant_profile_key(profile)
+            or int(entry.get("expiresAt") or 0) <= now
+            or (access and int(entry.get("accessExpiresAt") or 0) <= now)
+            or not hmac.compare_digest(entry.get("accessHash" if access else "grantHash", ""), _sha256(secret))):
+        raise ContentHubUnauthorized()
+    csrf = _cookie_value(event, _BLOG_CSRF)
+    if (not re.fullmatch(r"[A-Za-z0-9_-]{43}", csrf)
+            or not hmac.compare_digest(csrf, _header(event, DEFAULT_CSRF_HEADER_NAME))
+            or not hmac.compare_digest(_sha256(csrf), entry.get("csrfHash", ""))):
+        raise ContentHubForbidden()
+    user = _blog_user(profile, entry)
+    if not access:
+        return entry
+    # No credential hashes or storage identifiers are part of the actor.
+    return {"blogDevice": True, "domain": profile["domain"], "authProfileId": profile["authProfileId"],
+            "tenantProfileKey": _tenant_profile_key(profile), "subject": entry["subject"],
+            "roles": _string_list(user["roles"]), "environment": profile["environment"],
+            "tenantId": profile["tenantId"], "enabled": True, "approvalStatus": "approved"}
+
+
+def _blog_cookies(prefix="", grant="", access="", csrf=""):
+    def cookie(name, value, age, private=True):
+        return (f"{name}={value}; Max-Age={age if value else 0}; Path=/; Secure; SameSite=Strict"
+                + ("; HttpOnly" if private else ""))
+    return [cookie(_BLOG_GRANT, prefix + grant, _BLOG_IDLE),
+            cookie(_BLOG_ACCESS, prefix + access, _BLOG_LIFETIME),
+            cookie(_BLOG_CSRF, csrf, _BLOG_IDLE, False)]
+
+
+def _blog_info(entry):
+    return {"deviceId": entry["sk"][7:], "createdAt": int(entry["createdAt"]),
+            "expiresAt": int(entry["expiresAt"]), "lastUsedAt": int(entry["lastUsedAt"]),
+            "accessExpiresAt": int(entry["accessExpiresAt"])}
+
+
+def _blog_device_response(event, request_id):
+    payload = _request_payload(event)
+    action = payload.get("blogDevice")
+    if (action not in ("enroll", "renew", "forget", "list", "revoke", "status")
+            or set(payload) != ({"domain", "blogDevice", "deviceId"} if action == "revoke" else {"domain", "blogDevice"})
+            or payload.get("domain") != "zoositioweb.com.mx"
+            or _header(event, DOMAIN_HEADER) != payload["domain"] or _header(event, AUTH_PROFILE_HEADER) != "staff"):
+        raise ContentHubForbidden()
+    profile = _profile_for(payload["domain"], "staff")
+    hub = _blog_boundary(event, profile)
+    store = _store()
+    now = _now_epoch()
+    if action in ("renew", "forget", "status"):
+        entry = _blog_authorize(event, profile, access=False)
+        actor = {"subject": entry["subject"], "roles": _string_list(_blog_user(profile, entry)["roles"])}
+        if action == "status":
+            _require_content_hub_access(actor, profile, hub, "read", READ_PERMISSIONS["articleList"])
+            data = _blog_info(entry)
+            data["accessValid"] = False
+            if data["accessExpiresAt"] > now + 90:
+                try:
+                    _blog_authorize(event, profile, access=True)
+                    data["accessValid"] = True
+                except ContentHubUnauthorized:
+                    pass
+            return _json_response(200, {"ok": True, "data": data})
+    else:
+        # Only the owner with an interactive Auth Admin session can manage
+        # another installation. Delegated sessions cannot create descendants.
+        actor = _require_session(event, profile)
+        _require_csrf(event, actor, profile)
+        subject = _safe_id(actor.get("subject"))
+        owner_pk = "ZBD#" + _blog_owner(profile, subject)
+        if action == "list":
+            devices = [_blog_info(item) for item in store.list_blog_devices(owner_pk)
+                       if item.get("scope") == _BLOG_SCOPE and not item.get("revokedAt")
+                       and int(item.get("expiresAt") or 0) > now]
+            return _json_response(200, {"ok": True, "data": {"devices": devices}})
+        if action == "revoke":
+            device_id = payload.get("deviceId")
+            if not isinstance(device_id, str) or not re.fullmatch("[a-f0-9]{32}", device_id):
+                raise ContentHubError("Invalid device")
+            entry = store.get_blog_device(owner_pk, "DEVICE#" + device_id)
+            if not entry or entry.get("subject") != subject or entry.get("revokedAt"):
+                raise ContentHubNotFound()
+        else:
+            stamp = int(actor.get("blogMfaAt") or 0)
+            if not 0 <= now - stamp <= 300 or stamp != int(actor.get("createdAt") or -1):
+                raise ContentHubForbidden("Recent MFA required")
+            # At most one enrollment per MFA-authenticated session, including
+            # after revocation. This public identifier confers no authority.
+            device_id = _sha256("blog-device:" + actor["sessionIdHash"])[:32]
+            entry = {"pk": owner_pk, "sk": "DEVICE#" + device_id, "scope": _BLOG_SCOPE,
+                     "tenantProfileKey": _tenant_profile_key(profile), "subject": subject,
+                     "sessionVersion": int(actor["sessionVersion"]), "createdAt": now}
+            actor["roles"] = _string_list(_blog_user(profile, entry)["roles"])
+    if action in ("renew", "enroll"):
+        _require_content_hub_access(actor, profile, hub, "read", READ_PERMISSIONS["articleList"])
+    _audit_action_event(request_id, actor, profile, hub, "blogDevice" + action.title(), {}, {},
+                        decision="allowed", status="requested", status_code=200)
+    if action in ("forget", "revoke"):
+        store.revoke_blog_device(entry, now)
+        result = _json_response(200, {"ok": True, "data": {"revoked": True}})
+        if action == "forget":
+            result["cookies"] = _blog_cookies()
+        return result
+    grant, access, csrf = (secrets.token_urlsafe(32) for _ in range(3))
+    updated = {**entry, "lastUsedAt": now, "expiresAt": now + _BLOG_IDLE,
+               "accessExpiresAt": now + _BLOG_LIFETIME, "csrfHash": _sha256(csrf),
+               "grantHash": _sha256(grant), "accessHash": _sha256(access)}
+    store.save_blog_device(updated, previous=entry.get("grantHash"), now=now)
+    response = _json_response(200, {"ok": True, "data": _blog_info(updated)})
+    response["cookies"] = _blog_cookies(entry["pk"][4:] + "." + entry["sk"][7:] + ".", grant, access, csrf)
+    return response
+
+
 def _authorized_request(
     event: dict[str, Any],
     *,
@@ -404,9 +630,16 @@ def _authorized_request(
     if domain != _domain(_header(event, DOMAIN_HEADER)):
         raise ContentHubUnauthorized()
     profile = _profile_for(domain, auth_profile_id)
-    session = _require_session(event, profile)
-    if mutation:
-        _require_csrf(event, session, profile)
+    device_mode = _header(event, "x-zlp-blog-device")
+    if device_mode:
+        if device_mode != "editorial":
+            raise ContentHubForbidden()
+        _blog_boundary(event, profile)
+        session = _blog_authorize(event, profile, access=True)
+    else:
+        session = _require_session(event, profile)
+        if mutation:
+            _require_csrf(event, session, profile)
     if payload.get("domain") != session.get("domain") or auth_profile_id != session.get("authProfileId"):
         raise ContentHubUnauthorized()
     binding = _content_hub_binding(payload)
@@ -458,12 +691,15 @@ def _handle_read(
     binding: dict[str, Any],
     profile: dict[str, Any],
     hub: dict[str, Any],
+    *,
+    blog_device: bool = False,
 ) -> dict[str, Any]:
     store = _store()
     hub_id = hub["hubId"]
     if read_kind == "articleList":
         return {
-            "items": [_article_summary(item) for item in store.query_metadata(f"HUB#{hub_id}", "ARTICLE#")],
+            "items": [_article_summary(item) for item in store.query_metadata(f"HUB#{hub_id}", "ARTICLE#")
+                      if not blog_device or _blog_article(item)],
             **({"coverEditing": True} if _cover_editing_enabled(profile, hub) else {}),
         }
     if read_kind == "articleDetail":
@@ -473,7 +709,11 @@ def _handle_read(
         article = store.get_metadata(f"HUB#{hub_id}", f"ARTICLE#{article_id}")
         if not article:
             raise ContentHubNotFound()
-        package = _latest_article_package(store, article)
+        if blog_device:
+            _require_blog_article(article, article_id)
+        package = _latest_article_package(store, article, blog_device=blog_device)
+        if blog_device:
+            _require_blog_package(article, package)
         return {"item": _article_detail(article, package)}
     if read_kind == "taxonomyList":
         taxonomy_kind = _clean_string(binding.get("taxonomyKind") or _input_field(payload, "taxonomyKind"))
@@ -555,7 +795,7 @@ def _handle_action(
     if action_kind == "updatePackage":
         return _update_package(payload, binding, session, profile, hub)
     if action_kind == "validate":
-        return _validate_article(payload, binding, profile, hub)
+        return _validate_article(payload, binding, profile, hub, blog_device=session.get("blogDevice") is True)
     if action_kind == "submitReview":
         return _set_article_status(payload, binding, session, profile, hub, "review")
     if action_kind == "approveArticle":
@@ -584,6 +824,7 @@ def _handle_action(
 
 
 def _create_article(payload: dict[str, Any], session: dict[str, Any], profile: dict[str, Any], hub: dict[str, Any]) -> dict[str, Any]:
+    delegated = session.get("blogDevice") is True
     title = _safe_text(_input_field(payload, "title") or _input_field(payload, "name") or "Nuevo artículo", max_length=160)
     locale = _locale(_input_field(payload, "language") or hub.get("defaultLocale") or "es")
     slug = _slug(_input_field(payload, "slug") or title)
@@ -593,6 +834,14 @@ def _create_article(payload: dict[str, Any], session: dict[str, Any], profile: d
     path = _article_path(_input_field(payload, "path") or f"/blog/{category_slug}/{slug}")
     article_id = _safe_id(_input_field(payload, "articleId") or f"art_{time.time_ns()}_{slug[:40]}")
     revision_id = _safe_id(_input_field(payload, "revisionId") or "rev_001")
+    if delegated:
+        if (path != f"/blog/{category_slug}/{slug}" or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}", article_id)
+                or locale not in {"es", "en"}):
+            raise ContentHubForbidden()
+        if _store().get_metadata(f"HUB#{hub['hubId']}", f"ARTICLE#{article_id}"):
+            raise ContentHubConflict()
+        # Stage at a new key so even colliding creates cannot replace a package.
+        revision_id = "rev_" + os.urandom(16).hex()
     now = _now_iso()
     summary = _safe_text(_input_field(payload, "summary") or "", max_length=320)
     visibility = _visibility(_input_field(payload, "visibility") or "public")
@@ -638,10 +887,17 @@ def _create_article(payload: dict[str, Any], session: dict[str, Any], profile: d
     article.update(cover)
     package.update(cover)
     store = _store()
-    store.put_metadata(article)
-    _store_article_taxonomy(store, hub["hubId"], locale, category, tags, now)
-    store.put_metadata(revision)
-    store.put_json(revision["packageKey"], package)
+    if delegated:
+        _require_blog_article(article, article_id)
+        _require_blog_package(article, package)
+        store.put_json(revision["packageKey"], package)
+        # Taxonomy is shared with other sites. Leave its definitions untouched.
+        store.create_blog_article(article, revision)
+    else:
+        store.put_metadata(article)
+        _store_article_taxonomy(store, hub["hubId"], locale, category, tags, now)
+        store.put_metadata(revision)
+        store.put_json(revision["packageKey"], package)
     return {"article": _article_summary(article), "revision": _revision_summary(revision)}
 
 
@@ -891,12 +1147,15 @@ def _editable_article_package(
     }
 
 
-def _validate_article(payload: dict[str, Any], binding: dict[str, Any], profile: dict[str, Any], hub: dict[str, Any]) -> dict[str, Any]:
+def _validate_article(payload: dict[str, Any], binding: dict[str, Any], profile: dict[str, Any], hub: dict[str, Any],
+                      *, blog_device: bool = False) -> dict[str, Any]:
     del profile
     article_id = _safe_id(binding.get("articleId") or _input_field(payload, "articleId"))
     article = _store().get_metadata(f"HUB#{hub['hubId']}", f"ARTICLE#{article_id}")
     if not article:
         raise ContentHubNotFound()
+    if blog_device:
+        _require_blog_article(article, article_id)
     issues = []
     if not _clean_string(article.get("title")):
         issues.append({"severity": "error", "code": "missing-title", "message": "El artículo necesita título."})
@@ -923,12 +1182,23 @@ def _publish_article(
     article = store.get_metadata(f"HUB#{hub['hubId']}", f"ARTICLE#{article_id}")
     if not article:
         raise ContentHubNotFound()
+    delegated = session.get("blogDevice") is True
+    if delegated:
+        _require_blog_article(article, article_id)
+        if (not article.get("latestRevisionId") or _input_field(payload, "revisionId") != article["latestRevisionId"]
+                or _input_field(payload, "language") != article.get("primaryLocale")
+                or _input_field(payload, "path") != article.get("path")):
+            raise ContentHubConflict()
     revision_id = _safe_id(binding.get("revisionId") or _input_field(payload, "revisionId") or article.get("latestRevisionId"))
     revision = store.get_metadata(f"ARTICLE#{article_id}", f"REVISION#{revision_id}")
     if not revision or revision.get("hubId") != hub["hubId"]:
         raise ContentHubNotFound("Revision not found")
+    if delegated:
+        _require_blog_revision(article, revision)
     _require_article_approved_for_publish(article)
     package = store.get_json(revision["packageKey"])
+    if delegated:
+        _require_blog_package(article, package)
     primary_site = _article_primary_site({}, profile, hub, package.get("primarySite"))
     path = _article_path(_input_field(payload, "path") or article.get("path") or f"/blog/{_slug(article.get('title') or article_id)}")
     canonical_mode = _canonical_mode(_input_field(payload, "canonicalMode") or article.get("canonicalMode") or "self")
@@ -956,11 +1226,14 @@ def _publish_article(
         canonical_url,
         robots_policy,
     )
-    key = _published_bundle_key(profile, hub["hubId"], render_domain, locale, article_id, revision_id)
+    # Give each staged bundle a private, unique key. Only a successful CAS
+    # makes it reachable through the article and public slug together.
+    bundle_id = "zb_" + os.urandom(16).hex() if delegated else revision_id
+    key = _published_bundle_key(profile, hub["hubId"], render_domain, locale, article_id, bundle_id)
     if primary_site:
         bundle["primarySite"] = primary_site
     store.put_json(key, bundle)
-    store.update_metadata(f"HUB#{hub['hubId']}", f"ARTICLE#{article_id}", {
+    updates = {
         "status": "published",
         "visibility": "public",
         "publishedAt": published_at,
@@ -976,8 +1249,8 @@ def _publish_article(
         **_article_cover_fields(package),
         "updatedAt": now,
         "updatedBy": session["subject"],
-    })
-    store.put_metadata({
+    }
+    pointer = {
         "pk": f"SLUG#{profile['environment']}#{render_domain}#{locale}",
         "sk": f"PATH#{path}",
         "itemFamily": "SLUG",
@@ -987,7 +1260,12 @@ def _publish_article(
         "path": path,
         "publishedBundleKey": key,
         "updatedAt": now,
-    })
+    }
+    if delegated:
+        store.commit_blog_transition(article, updates, pointer)
+    else:
+        store.update_metadata(f"HUB#{hub['hubId']}", f"ARTICLE#{article_id}", updates)
+        store.put_metadata(pointer)
     return {"articleId": article_id, "revisionId": revision_id, "path": path, "publishedAt": published_at}
 
 
@@ -1521,12 +1799,19 @@ def _set_article_status(
     article = store.get_metadata(f"HUB#{hub['hubId']}", f"ARTICLE#{article_id}")
     if not article:
         raise ContentHubNotFound()
+    if session.get("blogDevice") is True:
+        _require_blog_article(article, article_id)
+        _require_blog_package(article, _latest_article_package(store, article, blog_device=True))
     _require_article_status_transition(article, status)
-    store.update_metadata(f"HUB#{hub['hubId']}", f"ARTICLE#{article_id}", {
+    updates = {
         "status": status,
         "updatedBy": session["subject"],
         "updatedAt": _now_iso(),
-    })
+    }
+    if session.get("blogDevice") is True:
+        store.commit_blog_transition(article, updates)
+    else:
+        store.update_metadata(f"HUB#{hub['hubId']}", f"ARTICLE#{article_id}", updates)
     return {"articleId": article_id, "status": status}
 
 
@@ -1777,18 +2062,104 @@ class DynamoContentHubStore:
         return self._s3
 
     def get_auth_session(self, session_hash: str) -> Optional[dict[str, Any]]:
-        return self.table(self.auth_session_table_name).get_item(Key={"sessionIdHash": session_hash}).get("Item")
+        return self.table(self.auth_session_table_name).get_item(
+            Key={"sessionIdHash": session_hash}, ConsistentRead=True
+        ).get("Item")
 
     def get_auth_user(self, tenant_profile_key: str, user_key: str) -> Optional[dict[str, Any]]:
         return self.table(self.auth_user_table_name).get_item(
-            Key={"tenantProfileKey": tenant_profile_key, "userKey": user_key}
+            Key={"tenantProfileKey": tenant_profile_key, "userKey": user_key}, ConsistentRead=True
         ).get("Item")
 
+    def get_blog_device(self, pk, sk):
+        return self.table(self.metadata_table_name).get_item(
+            Key={"pk": pk, "sk": sk}, ConsistentRead=True).get("Item")
+
+    def list_blog_devices(self, pk):
+        request = dict(KeyConditionExpression="pk = :pk AND begins_with(sk, :prefix)",
+                       ExpressionAttributeValues={":pk": pk, ":prefix": "DEVICE#"}, ConsistentRead=True)
+        while True:
+            page = self.table(self.metadata_table_name).query(**request)
+            yield from page.get("Items", [])
+            if not page.get("LastEvaluatedKey"):
+                return
+            request["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+    def save_blog_device(self, item, *, previous, now):
+        args = {"Item": item, "ConditionExpression": "attribute_not_exists(pk)"}
+        if previous:
+            args.update(ConditionExpression="grantHash = :old AND attribute_not_exists(revokedAt) AND expiresAt > :now",
+                        ExpressionAttributeValues={":old": previous, ":now": now})
+        try:
+            self.table(self.metadata_table_name).put_item(**args)
+        except Exception as exc:
+            if getattr(exc, "response", {}).get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                raise ContentHubConflict() from None
+            raise
+
+    def revoke_blog_device(self, item, now):
+        self.table(self.metadata_table_name).update_item(
+            Key={"pk": item["pk"], "sk": item["sk"]},
+            ConditionExpression="attribute_exists(pk)",
+            UpdateExpression="SET revokedAt = :now REMOVE grantHash, accessHash, csrfHash",
+            ExpressionAttributeValues={":now": now})
+
     def get_metadata(self, pk: str, sk: str) -> Optional[dict[str, Any]]:
-        return self.table(self.metadata_table_name).get_item(Key={"pk": pk, "sk": sk}).get("Item")
+        # Site ownership is an access boundary. Never authorize on a stale copy.
+        options = {"ConsistentRead": True} if pk == "HUB#zoosite-main" and sk.startswith("ARTICLE#") else {}
+        return self.table(self.metadata_table_name).get_item(Key={"pk": pk, "sk": sk}, **options).get("Item")
 
     def put_metadata(self, item: dict[str, Any]) -> None:
         self.table(self.metadata_table_name).put_item(Item=_without_empty(item))
+
+    def _write_blog_metadata(self, operations):
+        # The DynamoDB resource client serializes the native attribute values.
+        try:
+            self.dynamodb.meta.client.transact_write_items(TransactItems=operations)
+        except Exception as exc:
+            response = getattr(exc, "response", {})
+            if (response.get("Error", {}).get("Code") == "TransactionCanceledException"
+                    and any(reason.get("Code") == "ConditionalCheckFailed"
+                            for reason in response.get("CancellationReasons", []))):
+                raise ContentHubConflict() from None
+            raise
+
+    def create_blog_article(self, article, revision):
+        self._write_blog_metadata([
+            {"Put": {"TableName": self.metadata_table_name, "Item": _without_empty(item),
+                     "ConditionExpression": "attribute_not_exists(pk)"}}
+            for item in (article, revision)
+        ])
+
+    def commit_blog_transition(self, article, updates, pointer=None):
+        # Existing editors can move a draft between primary sites. Compare the
+        # exact approved scope, version, state and URL when committing the change.
+        expected = ("primarySite", "ownerDraftDomain", "originDraftDomain", "hubId",
+                    "articleId", "latestRevisionId", "status", "path", "primaryLocale")
+        names = {f"#old{i}": key for i, key in enumerate(expected)}
+        values = {f":old{i}": article[key] for i, key in enumerate(expected)}
+        condition = " AND ".join(f"#old{i} = :old{i}" for i in range(len(expected)))
+        condition += " AND (attribute_not_exists(publishedPrimarySite) OR publishedPrimarySite = :site)"
+        values[":site"] = _BLOG_SITE
+        changes = _without_empty(updates)
+        names.update({f"#new{i}": key for i, key in enumerate(changes)})
+        values.update({f":new{i}": value for i, value in enumerate(changes.values())})
+        operations = [{"Update": {
+            "TableName": self.metadata_table_name,
+            "Key": {"pk": article["pk"], "sk": article["sk"]},
+            "UpdateExpression": "SET " + ", ".join(f"#new{i} = :new{i}" for i in range(len(changes))),
+            "ConditionExpression": condition,
+            "ExpressionAttributeNames": names,
+            "ExpressionAttributeValues": values,
+        }}]
+        if pointer is not None:
+            operations.append({"Put": {
+                "TableName": self.metadata_table_name,
+                "Item": pointer,
+                "ConditionExpression": "attribute_not_exists(pk) OR (hubId = :hub AND articleId = :article)",
+                "ExpressionAttributeValues": {":hub": article["hubId"], ":article": article["articleId"]},
+            }})
+        self._write_blog_metadata(operations)
 
     def update_metadata(self, pk: str, sk: str, updates: dict[str, Any], *, expected_revision: Optional[str] = None) -> dict[str, Any]:
         return _update_item(self.table(self.metadata_table_name), {"pk": pk, "sk": sk}, updates, expected_revision=expected_revision)
@@ -1797,7 +2168,8 @@ class DynamoContentHubStore:
         self.table(self.metadata_table_name).delete_item(Key={"pk": pk, "sk": sk})
 
     def query_metadata(self, pk: str, sk_prefix: str) -> list[dict[str, Any]]:
-        return _query_items(self.table(self.metadata_table_name), pk, sk_prefix)
+        strong = pk == "HUB#zoosite-main" and sk_prefix.startswith("ARTICLE#")
+        return _query_items(self.table(self.metadata_table_name), pk, sk_prefix, consistent=strong)
 
     def put_media(self, item: dict[str, Any]) -> None:
         self.table(self.media_table_name).put_item(Item=_without_empty(item))
@@ -1851,7 +2223,7 @@ class DynamoContentHubStore:
         self.s3.put_object(Bucket=self.packages_bucket_name, Key=key, Body=payload, ContentType=content_type)
 
 
-def _query_items(table: Any, pk: str, sk_prefix: str) -> list[dict[str, Any]]:
+def _query_items(table: Any, pk: str, sk_prefix: str, *, consistent: bool = False) -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     exclusive_start_key: Optional[dict[str, Any]] = None
     while True:
@@ -1860,6 +2232,8 @@ def _query_items(table: Any, pk: str, sk_prefix: str) -> list[dict[str, Any]]:
             "ExpressionAttributeValues": {":pk": pk, ":sk": sk_prefix},
             "Limit": 200,
         }
+        if consistent:
+            request["ConsistentRead"] = True
         if exclusive_start_key:
             request["ExclusiveStartKey"] = exclusive_start_key
         response = table.query(**request)
@@ -2113,12 +2487,14 @@ def _published_bundle_key(profile: dict[str, Any], hub_id: str, render_domain: s
     return f"content-hubs/{profile['environment']}/{hub_id}/published/{render_domain}/{locale}/{article_id}/{revision_id}/bundle.json"
 
 
-def _latest_article_package(store: Any, article: dict[str, Any]) -> dict[str, Any]:
+def _latest_article_package(store: Any, article: dict[str, Any], *, blog_device: bool = False) -> dict[str, Any]:
     article_id = _clean_string(article.get("articleId"))
     revision_id = _clean_string(article.get("latestRevisionId"))
     if not article_id or not revision_id:
         return {}
     revision = store.get_metadata(f"ARTICLE#{article_id}", f"REVISION#{revision_id}")
+    if blog_device:
+        _require_blog_revision(article, revision)
     if not revision or not revision.get("packageKey"):
         return {}
     try:

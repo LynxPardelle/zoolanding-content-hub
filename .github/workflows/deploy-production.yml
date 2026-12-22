@@ -45,7 +45,7 @@ jobs:
           export PROMOTED_SOURCE_SHA PROMOTED_SOURCE_TREE PROMOTED_TARGET_BASE_SHA PROMOTED_MERGE_TREE
           mode="$(python tools/classify_production_promotion.py)"
           case "$mode" in
-            thn-source-only|v1-preserve-published-at) ;;
+            thn-source-only|v1-preserve-published-at|v1-zooblog-devices) ;;
             *) exit 1 ;;
           esac
           printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
@@ -54,11 +54,12 @@ jobs:
           python -m unittest discover -s tests -p 'test_classify_production_promotion.py'
           python -m unittest discover -s tests -p 'test_v1_publication_date_patch.py'
           python -m unittest discover -s tests -p 'test_v1_publication_date_release.py'
+          python -m unittest discover -s tests -p 'test_blog_device_release.py'
 
   deploy:
     runs-on: ubuntu-latest
     needs: guard
-    if: needs.guard.outputs.mode == 'v1-preserve-published-at'
+    if: needs.guard.outputs.mode == 'v1-preserve-published-at' || needs.guard.outputs.mode == 'v1-zooblog-devices'
     environment: production
     timeout-minutes: 30
     permissions:
@@ -126,7 +127,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: v1-publication-date-${{ github.run_id }}
+          name: v1-reviewed-${{ github.run_id }}
           path: ${{ runner.temp }}/v1-date-public-receipt.json
           retention-days: 30
           if-no-files-found: ignore
